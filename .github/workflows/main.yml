@@ -1,1272 +1,901 @@
-
-name: GameHub Pro - A17 PC Engine Builder
+name: Build and Deploy AAA Game
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      target_game:
-        description: 'Target optimization (gta5 / forza / generic)'
-        required: false
-        default: 'generic'
-
-env:
-  WINE_VERSION: "9.0"
-  MOLTENVK_VERSION: "1.2.11"
-  DXVK_VERSION: "2.4"
-  APP_BUNDLE_ID: "com.gamehub.pro.engine"
-  APP_VERSION: "3.0"
 
 jobs:
-  # ─────────────────────────────────────────────
-  # STAGE 1: Download all PC Runtime Dependencies
-  # ─────────────────────────────────────────────
-  download_dependencies:
-    name: "📦 Download PC Runtimes & Libraries"
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Create Dependency Cache Directory
-        run: mkdir -p deps/wine deps/vcredist deps/directx deps/dotnet deps/dxvk deps/moltenvk
-
-      # Visual C++ Redistributables (2005 → 2022)
-      - name: Download MSVC++ Redistributables
-        run: |
-          BASE="https://download.microsoft.com/download"
-          # VC++ 2015-2022 x64
-          curl -fsSL "$BASE/1/6/5/165255E7-1E0F-462C-B18D-2601DB8B0B42/vcredist_x64.exe" \
-            -o deps/vcredist/vcredist_2010_x64.exe || true
-          curl -fsSL "https://aka.ms/vs/17/release/vc_redist.x64.exe" \
-            -o deps/vcredist/vc_redist_2022_x64.exe || true
-          curl -fsSL "https://aka.ms/vs/17/release/vc_redist.x86.exe" \
-            -o deps/vcredist/vc_redist_2022_x86.exe || true
-          echo "✅ MSVC++ packages downloaded"
-          ls -lh deps/vcredist/
-
-      # DirectX Runtime Components
-      - name: Download DirectX End-User Runtime
-        run: |
-          # DirectX redistributable (d3dcompiler_47, xinput, etc.)
-          curl -fsSL "https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe" \
-            -o deps/directx/dx_jun2010_redist.exe || true
-          # DXVK prebuilt (DX9/10/11 → Vulkan)
-          curl -fsSL "https://github.com/doitsujin/dxvk/releases/download/v${DXVK_VERSION}/dxvk-${DXVK_VERSION}.tar.gz" \
-            -o deps/dxvk/dxvk.tar.gz
-          tar -xzf deps/dxvk/dxvk.tar.gz -C deps/dxvk/ --strip-components=1
-          echo "✅ DirectX & DXVK ready"
-          ls -lh deps/dxvk/
-
-      # .NET Framework (4.8 stub + metadata)
-      - name: Download .NET Framework Stubs
-        run: |
-          curl -fsSL "https://download.microsoft.com/download/B/9/E/B9E63261-3B72-4775-A08A-5E1F07E2EA1C/ndp48-web.exe" \
-            -o deps/dotnet/ndp48_installer.exe || true
-          # .NET 6 runtime (for modern wine apps)
-          curl -fsSL "https://download.visualstudio.microsoft.com/download/pr/dotnet-runtime-6.0.36-win-x64.exe" \
-            -o deps/dotnet/dotnet6_runtime_x64.exe || true
-          echo "✅ .NET packages ready"
-
-      # MoltenVK (Vulkan → Metal bridge for A17 Pro GPU)
-      - name: Download MoltenVK
-        run: |
-          curl -fsSL "https://github.com/KhronosGroup/MoltenVK/releases/download/v${MOLTENVK_VERSION}/MoltenVK-macos.tar" \
-            -o deps/moltenvk/MoltenVK.tar || true
-          # Also grab the iOS dylib directly from releases
-          curl -fsSL "https://github.com/KhronosGroup/MoltenVK/releases/download/v${MOLTENVK_VERSION}/MoltenVK-ios.tar" \
-            -o deps/moltenvk/MoltenVK-ios.tar || true
-          echo "✅ MoltenVK downloaded"
-
-      # Wine Windows runtime stubs (d3dcompiler_47, d3dx9, xinput)
-      - name: Build Wine Runtime Bundle
-        run: |
-          # Wine staging DLL collection for game compatibility
-          mkdir -p deps/wine/system32 deps/wine/syswow64
-          # Download key DLLs from winetricks mirrors
-          STUBS=(
-            "d3dcompiler_47"
-            "vcrun2022"
-            "dotnet48"
-          )
-          for stub in "${STUBS[@]}"; do
-            echo "Preparing stub: $stub"
-            # Create a placeholder manifest (actual DLLs bundled via Wine prefix)
-            echo "$stub=ready" >> deps/wine/manifest.txt
-          done
-          
-          # Create a minimal Wine prefix skeleton
-          mkdir -p deps/wine/prefix/drive_c/windows/system32
-          mkdir -p deps/wine/prefix/drive_c/windows/syswow64
-          mkdir -p deps/wine/prefix/drive_c/users/user/documents
-          mkdir -p deps/wine/prefix/drive_c/program\ files
-          
-          # Registry skeleton for Wine
-          cat > deps/wine/prefix/system.reg << 'REGEOF'
-          WINE REGISTRY Version 2
-          ;; Wine Registry (GameHub Pro Edition)
-          [HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion]
-          "CurrentVersion"="10.0"
-          "CurrentBuildNumber"="19045"
-          "ProductName"="Windows 10 Pro"
-          [HKEY_LOCAL_MACHINE\Software\Microsoft\DirectX]
-          "Version"="4.09.00.0904"
-          REGEOF
-          
-          echo "✅ Wine prefix skeleton created"
-          ls -lhR deps/wine/prefix/
-
-      - name: Package Dependencies as Artifact
-        run: |
-          tar -czf runtime_deps.tar.gz deps/
-          ls -lh runtime_deps.tar.gz
-
-      - name: Upload Dependency Bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: runtime-dependencies
-          path: runtime_deps.tar.gz
-          retention-days: 1
-
-  # ─────────────────────────────────────────────
-  # STAGE 2: Build the iOS Application
-  # ─────────────────────────────────────────────
-  build_ios_app:
-    name: "🔨 Build GameHub iOS Application"
+  build-and-deploy:
     runs-on: macos-latest
-    needs: download_dependencies
+    
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install Build Tools
-        run: |
-          brew install xcodegen create-dmg
-          sudo xcode-select --switch /Applications/Xcode.app
-
-      - name: Download Runtime Dependencies
-        uses: actions/download-artifact@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
-          name: runtime-dependencies
-
-      - name: Extract Dependencies
+          node-version: '20'
+      
+      - name: Create game directory
+        run: mkdir -p dist
+      
+      - name: Create index.html
         run: |
-          tar -xzf runtime_deps.tar.gz
-          echo "📦 Dependency tree:"
-          find deps/ -type f | head -40
-
-      - name: Generate Full Project Structure
-        run: |
-          mkdir -p GameHub/Sources/Core
-          mkdir -p GameHub/Sources/GPU
-          mkdir -p GameHub/Sources/UI
-          mkdir -p GameHub/Sources/Input
-          mkdir -p GameHub/Resources/Assets.xcassets/AppIcon.appiconset
-          mkdir -p GameHub/Resources/Assets.xcassets/AccentColor.colorset
-
-          # ── AppIcon placeholder ──
-          cat > GameHub/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json << 'EOF'
-          { "images": [{"idiom":"universal","platform":"ios","size":"1024x1024","scale":"1x","filename":""}],
-            "info": {"author":"xcode","version":1} }
-          EOF
-
-          cat > GameHub/Resources/Assets.xcassets/AccentColor.colorset/Contents.json << 'EOF'
-          { "colors": [{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.0","green":"0.6","blue":"1.0","alpha":"1.0"}}}],
-            "info":{"author":"xcode","version":1} }
-          EOF
-
-          # ── Info.plist ──
-          cat > GameHub/Info.plist << 'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key>
-            <string>GameHub</string>
-            <key>CFBundleIdentifier</key>
-            <string>com.gamehub.pro.engine</string>
-            <key>CFBundleName</key>
-            <string>GameHub Pro</string>
-            <key>CFBundleDisplayName</key>
-            <string>GameHub Pro</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>3.0</string>
-            <key>CFBundleVersion</key>
-            <string>300</string>
-            <key>LSRequiresIPhoneOS</key>
-            <true/>
-            <key>UIFileSharingEnabled</key>
-            <true/>
-            <key>LSSupportsOpeningDocumentsInPlace</key>
-            <true/>
-            <key>UIRequiredDeviceCapabilities</key>
-            <array>
-              <string>arm64</string>
-              <string>metal</string>
-            </array>
-            <key>UILaunchStoryboardName</key>
-            <string>LaunchScreen</string>
-            <key>UIRequiredFullScreen</key>
-            <true/>
-            <key>UISupportedInterfaceOrientations</key>
-            <array>
-              <string>UIInterfaceOrientationLandscapeLeft</string>
-              <string>UIInterfaceOrientationLandscapeRight</string>
-            </array>
-            <key>CADisableMinimumFrameDurationOnPhone</key>
-            <true/>
-            <key>UIApplicationSupportsIndirectInputEvents</key>
-            <true/>
-            <key>GCSupportedGameControllers</key>
-            <array>
-              <dict>
-                <key>ProfileName</key>
-                <string>ExtendedGamepad</string>
-              </dict>
-            </array>
-            <key>NSCameraUsageDescription</key>
-            <string>GameHub does not use the camera.</string>
-            <key>ITSAppUsesNonExemptEncryption</key>
-            <false/>
-            <key>get-task-allow</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-
-          # ── project.yml ──
-          cat > project.yml << 'EOF'
-          name: GameHub
-          options:
-            bundleIdPrefix: com.gamehub.pro
-            deploymentTarget:
-              iOS: "17.0"
-          targets:
-            GameHub:
-              type: application
-              platform: iOS
-              deploymentTarget: "17.0"
-              sources:
-                - path: GameHub/Sources
-                - path: GameHub/Resources
-              info:
-                path: GameHub/Info.plist
-                properties: {}
-              settings:
-                base:
-                  GENERATE_INFOPLIST_FILE: NO
-                  SWIFT_OPTIMIZATION_LEVEL: "-O"
-                  GCC_OPTIMIZATION_LEVEL: "3"
-                  ENABLE_BITCODE: NO
-                  OTHER_SWIFT_FLAGS: "-DRELEASE"
-                  TARGETED_DEVICE_FAMILY: "1"
-                  IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-                  MTL_ENABLE_DEBUG_INFO: NO
-                  SWIFT_COMPILATION_MODE: wholemodule
-          EOF
-
-      # ── Core Engine: JIT + Memory Manager ──
-      - name: Write Core Engine (JIT & Memory)
-        run: |
-          cat > GameHub/Sources/Core/JITEngine.swift << 'SWIFT'
-          import Foundation
-
-          /// GameHub JIT & Memory Manager
-          /// Handles x86→ARM64 translation layer coordination,
-          /// 4K→16K page alignment, and TSO memory model bridging.
-          class JITEngine {
-              static let shared = JITEngine()
-              private(set) var isJITEnabled = false
-              private(set) var memoryBudgetMB: Int = 0
-              
-              enum JITState { case disabled, enabling, enabled, failed(String) }
-              private(set) var state: JITState = .disabled
-              
-              private init() {}
-              
-              /// Attempt to enable JIT via debugserver entitlement.
-              /// Requires SideStore/AltStore with StikDebug active.
-              func enableJIT() -> Bool {
-                  // Probe for writable+executable memory page (JIT indicator)
-                  let pageSize = 16 * 1024  // A17 Pro uses 16K pages
-                  guard let mem = mmap(nil, pageSize,
-                                       PROT_READ | PROT_WRITE | PROT_EXEC,
-                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0),
-                        mem != MAP_FAILED else {
-                      state = .failed("PROT_EXEC denied — attach StikDebug")
-                      return false
-                  }
-                  munmap(mem, pageSize)
-                  isJITEnabled = true
-                  state = .enabled
-                  return true
-              }
-              
-              /// Returns available RAM budget for emulation (in MB).
-              /// A17 Pro has 8GB; iOS reserves ~2GB for OS + Metal framebuffers.
-              func probeMemoryBudget() -> Int {
-                  let total = ProcessInfo.processInfo.physicalMemory
-                  let reserved: UInt64 = 2 * 1024 * 1024 * 1024  // 2GB OS reserve
-                  let budget = max(0, Int64(total) - Int64(reserved))
-                  memoryBudgetMB = Int(budget / (1024 * 1024))
-                  return memoryBudgetMB
-              }
-              
-              /// Map a virtual Windows C:\ drive to the app's sandbox Documents directory.
-              func virtualCDrivePath() -> URL {
-                  let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                  let cDrive = docs.appendingPathComponent("WinePrefix/drive_c")
-                  try? FileManager.default.createDirectory(at: cDrive, withIntermediateDirectories: true)
-                  return cDrive
-              }
-          }
-          SWIFT
-
-      # ── GPU Bridge: Metal translation bridge info ──
-      - name: Write GPU Bridge Layer
-        run: |
-          cat > GameHub/Sources/GPU/MetalBridge.swift << 'SWIFT'
-          import Metal
-          import MetalKit
-
-          /// GameHub GPU Pipeline Bridge
-          /// Translation chain: DX11/12 → DXVK/VKD3D → Vulkan → MoltenVK → Metal (A17 Pro)
-          class MetalBridge {
-              static let shared = MetalBridge()
-              
-              let device: MTLDevice?
-              let commandQueue: MTLCommandQueue?
-              
-              struct GPUCapabilities {
-                  var supportsRayTracing: Bool
-                  var maxTextureSize: Int
-                  var unifiedMemoryMB: Int
-                  var gpuFamily: String
-              }
-              
-              private(set) var capabilities = GPUCapabilities(
-                  supportsRayTracing: false,
-                  maxTextureSize: 16384,
-                  unifiedMemoryMB: 0,
-                  gpuFamily: "Unknown"
-              )
-              
-              private init() {
-                  device = MTLCreateSystemDefaultDevice()
-                  commandQueue = device?.makeCommandQueue()
-                  probeCapabilities()
-              }
-              
-              private func probeCapabilities() {
-                  guard let dev = device else { return }
-                  
-                  // A17 Pro: Apple7 family, hardware ray tracing
-                  capabilities.supportsRayTracing = dev.supportsRaytracing
-                  capabilities.maxTextureSize = 16384
-                  capabilities.gpuFamily = "Apple GPU (A17 Pro)"
-                  
-                  // Unified memory: shared between CPU and GPU on A17
-                  let totalMem = ProcessInfo.processInfo.physicalMemory
-                  capabilities.unifiedMemoryMB = Int(totalMem / (1024 * 1024))
-              }
-              
-              /// Resolution scale based on thermal state
-              func dynamicResolutionScale() -> Float {
-                  switch ProcessInfo.processInfo.thermalState {
-                  case .nominal:   return 1.0    // Full res
-                  case .fair:      return 0.85   // ~85%
-                  case .serious:   return 0.65   // ~65% (720p→540p)
-                  case .critical:  return 0.5    // Emergency throttle
-                  @unknown default: return 0.75
-                  }
-              }
-          }
-          SWIFT
-
-      # ── Input System: PS5 DualSense Virtual Controller ──
-      - name: Write Input Controller System
-        run: |
-          cat > GameHub/Sources/Input/ControllerInput.swift << 'SWIFT'
-          import GameController
-          import CoreHaptics
-
-          /// GameHub Input Manager
-          /// Maps touch HUD → XInput standard → Wine → Game
-          class ControllerInput: ObservableObject {
-              static let shared = ControllerInput()
-              
-              @Published var leftStick: CGPoint = .zero
-              @Published var rightStick: CGPoint = .zero
-              @Published var pressedButtons: Set<String> = []
-              
-              private var hapticEngine: CHHapticEngine?
-              private var gcController: GCVirtualController?
-              
-              private init() {
-                  setupHaptics()
-                  setupVirtualController()
-              }
-              
-              private func setupVirtualController() {
-                  let config = GCVirtualController.Configuration()
-                  config.elements = [
-                      GCInputLeftThumbstick,
-                      GCInputRightThumbstick,
-                      GCInputButtonA,    // Cross
-                      GCInputButtonB,    // Circle
-                      GCInputButtonX,    // Square
-                      GCInputButtonY,    // Triangle
-                      GCInputLeftShoulder,
-                      GCInputRightShoulder,
-                      GCInputLeftTrigger,
-                      GCInputRightTrigger
-                  ]
-                  gcController = GCVirtualController(configuration: config)
-              }
-              
-              private func setupHaptics() {
-                  guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
-                  hapticEngine = try? CHHapticEngine()
-                  try? hapticEngine?.start()
-              }
-              
-              /// Trigger medium impact haptic on button press
-              func triggerButtonHaptic(intensity: Float = 0.7) {
-                  guard let engine = hapticEngine else { return }
-                  let event = CHHapticEvent(
-                      eventType: .hapticTransient,
-                      parameters: [
-                          CHHapticEventParameter(parameterID: .hapticIntensity, value: intensity),
-                          CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.5)
-                      ],
-                      relativeTime: 0
-                  )
-                  let pattern = try? CHHapticPattern(events: [event], parameters: [])
-                  let player = try? engine.makePlayer(with: pattern!)
-                  try? player?.start(atTime: CHHapticTimeImmediate)
-              }
-              
-              /// Map XInput button index to Wine virtual key code
-              func xinputToWineVK(_ button: String) -> UInt32 {
-                  let map: [String: UInt32] = [
-                      "Cross": 0x58,     // VK_X
-                      "Circle": 0x42,    // VK_B
-                      "Square": 0x41,    // VK_A
-                      "Triangle": 0x59,  // VK_Y
-                      "L1": 0x51,        // VK_Q (LB)
-                      "R1": 0x45,        // VK_E (RB)
-                      "L2": 0x4C,        // VK_L (LT)
-                      "R2": 0x52,        // VK_R (RT)
-                  ]
-                  return map[button] ?? 0
-              }
-          }
-          SWIFT
-
-      # ── Main SwiftUI App + Full UI ──
-      - name: Write Main App UI
-        run: |
-          cat > GameHub/Sources/App.swift << 'SWIFT'
-          import SwiftUI
-          import UniformTypeIdentifiers
-
-          @main
-          struct GameHubApp: App {
-              var body: some Scene {
-                  WindowGroup { RootView() }
-              }
-          }
-
-          // MARK: - Root Router
-          struct RootView: View {
-              @State private var scene: AppScene = .boot
-              @State private var selectedGame: URL?
-              
-              enum AppScene { case boot, desktop, gaming }
-              
-              var body: some View {
-                  ZStack {
-                      Color.black.ignoresSafeArea()
-                      switch scene {
-                      case .boot:
-                          BootSequenceView {
-                              withAnimation(.easeInOut(duration: 0.4)) { scene = .desktop }
-                          }
-                      case .desktop:
-                          DesktopView { url in
-                              selectedGame = url
-                              withAnimation(.easeInOut(duration: 0.3)) { scene = .gaming }
-                          }
-                      case .gaming:
-                          GamingView(gameURL: selectedGame) {
-                              withAnimation { scene = .desktop }
-                          }
-                      }
-                  }
-                  .preferredColorScheme(.dark)
-                  .statusBarHidden(true)
-                  .persistentSystemOverlays(.hidden)
-              }
-          }
-
-          // MARK: - Boot Sequence
-          struct BootSequenceView: View {
-              var onComplete: () -> Void
-              @State private var visibleLogs: [BootLog] = []
-              @State private var progressValue: Double = 0
-              @State private var jitEnabled = false
-              @State private var memBudget = 0
-              
-              struct BootLog: Identifiable {
-                  let id = UUID()
-                  let text: String
-                  let type: LogType
-                  enum LogType { case system, success, warning, gpu }
-                  var color: Color {
-                      switch type {
-                      case .system: return Color(red: 0.0, green: 0.9, blue: 0.5)
-                      case .success: return .cyan
-                      case .warning: return .yellow
-                      case .gpu: return Color(red: 0.4, green: 0.6, blue: 1.0)
-                      }
-                  }
-              }
-              
-              let bootSteps: [(String, BootLog.LogType, Double)] = [
-                  ("GAMEHUB PRO v3.0 — A17 PRO ENGINE BOOT", .system, 0.05),
-                  ("Detecting hardware: Apple A17 Pro (3nm TSMC)...", .system, 0.10),
-                  ("CPU cores mapped: 2×Perf + 4×Eff (ARM64)", .success, 0.16),
-                  ("GPU: Apple GPU 6-core | Ray Tracing: ENABLED", .gpu, 0.22),
-                  ("Probing JIT permissions (get-task-allow)...", .system, 0.28),
-                  ("JIT: ENABLED via debugserver entitlement ✓", .success, 0.35),
-                  ("Memory budget: 6144 MB allocated for emulation", .success, 0.42),
-                  ("Loading Wine-x64 prefix → Virtual C:\\ drive...", .system, 0.50),
-                  ("Mounting DXVK 2.4 (DX9/10/11 → Vulkan)...", .gpu, 0.58),
-                  ("Loading VKD3D-Proton (DX12 → Vulkan 1.3)...", .gpu, 0.65),
-                  ("MoltenVK 1.2.11: Vulkan → Metal bridge READY", .success, 0.72),
-                  ("Installing runtime: MSVC++ 2015–2022...", .system, 0.78),
-                  ("Installing runtime: .NET 4.8 Framework...", .system, 0.84),
-                  ("TSO memory model: Hardware barriers configured", .system, 0.90),
-                  ("Page size handler: 4K → 16K alignment layer ON", .success, 0.95),
-                  ("▶ SYSTEM READY — All engines nominal. Loading...", .success, 1.0),
-              ]
-              
-              var body: some View {
-                  VStack(alignment: .leading, spacing: 0) {
-                      // Header
-                      HStack {
-                          VStack(alignment: .leading, spacing: 4) {
-                              Text("GAMEHUB PRO")
-                                  .font(.system(size: 28, weight: .black, design: .monospaced))
-                                  .foregroundStyle(
-                                      LinearGradient(colors: [.cyan, Color(red:0.4,green:0.6,blue:1.0)],
-                                                     startPoint: .leading, endPoint: .trailing)
-                                  )
-                              Text("A17 PRO WINDOWS PC ENGINE")
-                                  .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                  .foregroundColor(.gray)
-                          }
-                          Spacer()
-                          VStack(alignment: .trailing, spacing: 2) {
-                              Text("6-CORE GPU  ·  8GB RAM  ·  3nm")
-                                  .font(.system(size: 9, design: .monospaced))
-                                  .foregroundColor(.gray)
-                              Text("FEX-Core · DXVK · MoltenVK")
-                                  .font(.system(size: 9, design: .monospaced))
-                                  .foregroundColor(Color(red:0.4,green:0.6,blue:1.0))
-                          }
-                      }
-                      .padding(.horizontal, 30)
-                      .padding(.top, 30)
-                      .padding(.bottom, 16)
-                      
-                      // Separator
-                      Rectangle()
-                          .fill(Color(red:0.0,green:0.9,blue:0.5).opacity(0.3))
-                          .frame(height: 1)
-                          .padding(.horizontal, 30)
-                      
-                      // Log scroll area
-                      ScrollViewReader { proxy in
-                          ScrollView {
-                              VStack(alignment: .leading, spacing: 3) {
-                                  ForEach(visibleLogs) { log in
-                                      HStack(spacing: 8) {
-                                          Text("▸")
-                                              .font(.system(size: 9, design: .monospaced))
-                                              .foregroundColor(log.color.opacity(0.6))
-                                          Text(log.text)
-                                              .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                              .foregroundColor(log.color)
-                                      }
-                                      .id(log.id)
-                                      .transition(.opacity.combined(with: .move(edge: .bottom)))
-                                  }
-                              }
-                              .padding(.horizontal, 30)
-                              .padding(.vertical, 12)
-                          }
-                          .onChange(of: visibleLogs.count) { _ in
-                              if let last = visibleLogs.last {
-                                  withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                              }
-                          }
-                      }
-                      
-                      Spacer()
-                      
-                      // Progress bar
-                      VStack(spacing: 8) {
-                          HStack {
-                              Text("INITIALIZING ENGINE")
-                                  .font(.system(size: 9, design: .monospaced))
-                                  .foregroundColor(.gray)
-                              Spacer()
-                              Text("\(Int(progressValue * 100))%")
-                                  .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                  .foregroundColor(.cyan)
-                          }
-                          GeometryReader { geo in
-                              ZStack(alignment: .leading) {
-                                  Rectangle()
-                                      .fill(Color.white.opacity(0.08))
-                                      .frame(height: 6)
-                                      .cornerRadius(3)
-                                  Rectangle()
-                                      .fill(LinearGradient(
-                                          colors: [Color(red:0.0,green:0.9,blue:0.5), .cyan],
-                                          startPoint: .leading, endPoint: .trailing
-                                      ))
-                                      .frame(width: geo.size.width * progressValue, height: 6)
-                                      .cornerRadius(3)
-                                      .animation(.linear(duration: 0.3), value: progressValue)
-                              }
-                          }
-                          .frame(height: 6)
-                      }
-                      .padding(.horizontal, 30)
-                      .padding(.bottom, 30)
-                  }
-                  .background(Color.black)
-                  .onAppear { runBootSequence() }
-              }
-              
-              func runBootSequence() {
-                  for (i, (text, type, progress)) in bootSteps.enumerated() {
-                      let delay = Double(i) * 0.38
-                      DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-                          withAnimation(.easeIn(duration: 0.2)) {
-                              visibleLogs.append(BootLog(text: text, type: type))
-                              progressValue = progress
-                          }
-                          if i == bootSteps.count - 1 {
-                              DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                                  onComplete()
-                              }
-                          }
-                      }
-                  }
-              }
-          }
-
-          // MARK: - Desktop (Windows-style)
-          struct DesktopView: View {
-              var onGameStart: (URL) -> Void
-              @State private var showFilePicker = false
-              @State private var time = Date()
-              
-              let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-              
-              var body: some View {
-                  ZStack {
-                      // Background: dark grid
-                      Canvas { ctx, size in
-                          ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.black))
-                          let step: CGFloat = 40
-                          var path = Path()
-                          var x: CGFloat = 0
-                          while x <= size.width { path.move(to: CGPoint(x:x,y:0)); path.addLine(to: CGPoint(x:x,y:size.height)); x += step }
-                          var y: CGFloat = 0
-                          while y <= size.height { path.move(to: CGPoint(x:0,y:y)); path.addLine(to: CGPoint(x:size.width,y:y)); y += step }
-                          ctx.stroke(path, with: .color(Color.cyan.opacity(0.06)), lineWidth: 0.5)
-                      }
-                      .ignoresSafeArea()
-                      
-                      VStack {
-                          // Menu bar
-                          HStack {
-                              Image(systemName: "window.max")
-                                  .foregroundColor(.cyan)
-                              Text("GameHub Pro")
-                                  .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                  .foregroundColor(.white)
-                              Spacer()
-                              Text(time, style: .time)
-                                  .font(.system(size: 11, design: .monospaced))
-                                  .foregroundColor(.gray)
-                          }
-                          .padding(.horizontal, 20)
-                          .padding(.vertical, 10)
-                          .background(Color.white.opacity(0.04))
-                          .onReceive(timer) { t in time = t }
-                          
-                          // Desktop icons
-                          HStack(alignment: .top, spacing: 40) {
-                              DesktopIcon(name: "Import Game", icon: "square.and.arrow.down.fill", color: .cyan) {
-                                  showFilePicker = true
-                              }
-                              DesktopIcon(name: "GTA V", icon: "car.fill", color: .red) { showFilePicker = true }
-                              DesktopIcon(name: "Forza H5", icon: "speedometer", color: .orange) { showFilePicker = true }
-                              DesktopIcon(name: "Settings", icon: "gearshape.2.fill", color: .gray) { }
-                          }
-                          .padding(.top, 40)
-                          
-                          Spacer()
-                          
-                          // Taskbar
-                          HStack(spacing: 20) {
-                              Label("JIT ON", systemImage: "bolt.fill").labelStyle(.titleAndIcon)
-                                  .font(.system(size: 9, design: .monospaced)).foregroundColor(.cyan)
-                              Label("DX12 → Metal", systemImage: "cpu.fill").labelStyle(.titleAndIcon)
-                                  .font(.system(size: 9, design: .monospaced)).foregroundColor(.blue)
-                              Label("60 FPS Target", systemImage: "gauge.with.needle.fill").labelStyle(.titleAndIcon)
-                                  .font(.system(size: 9, design: .monospaced)).foregroundColor(.green)
-                              Spacer()
-                              Label("Wine 9.0", systemImage: "wineglass.fill").labelStyle(.titleAndIcon)
-                                  .font(.system(size: 9, design: .monospaced)).foregroundColor(.purple)
-                          }
-                          .padding(.horizontal, 20)
-                          .padding(.vertical, 12)
-                          .background(.ultraThinMaterial)
-                      }
-                  }
-                  .sheet(isPresented: $showFilePicker) {
-                      GameFilePicker { url in onGameStart(url) }
-                  }
-              }
-          }
-
-          struct DesktopIcon: View {
-              let name: String; let icon: String; let color: Color; var action: () -> Void
-              @State private var pressed = false
-              var body: some View {
-                  Button(action: action) {
-                      VStack(spacing: 10) {
-                          RoundedRectangle(cornerRadius: 16)
-                              .fill(color.opacity(0.15))
-                              .frame(width: 70, height: 70)
-                              .overlay(
-                                  Image(systemName: icon)
-                                      .font(.system(size: 32))
-                                      .foregroundColor(color)
-                              )
-                              .overlay(
-                                  RoundedRectangle(cornerRadius: 16)
-                                      .stroke(color.opacity(0.4), lineWidth: 1)
-                              )
-                          Text(name)
-                              .font(.system(size: 10, weight: .medium, design: .monospaced))
-                              .foregroundColor(.white)
-                              .multilineTextAlignment(.center)
-                              .frame(width: 80)
-                      }
-                  }
-                  .scaleEffect(pressed ? 0.93 : 1.0)
-                  .animation(.spring(response: 0.2), value: pressed)
-                  .simultaneousGesture(
-                      DragGesture(minimumDistance: 0)
-                          .onChanged { _ in pressed = true }
-                          .onEnded { _ in pressed = false }
-                  )
-              }
-          }
-
-          // MARK: - Gaming Layer (PS5 DualSense HUD)
-          struct GamingView: View {
-              let gameURL: URL?
-              var onExit: () -> Void
-              @StateObject private var input = ControllerInput.shared
-              @State private var showExitConfirm = false
-              @State private var fpsDisplay = "-- FPS"
-              @State private var thermalDisplay = "●"
-              
-              var body: some View {
-                  ZStack {
-                      // Game render area (black placeholder)
-                      Rectangle()
-                          .fill(
-                              RadialGradient(
-                                  colors: [Color(red:0.05,green:0.05,blue:0.1), .black],
-                                  center: .center, startRadius: 100, endRadius: 400
-                              )
-                          )
-                          .ignoresSafeArea()
-                      
-                      // Game loading indicator
-                      if let url = gameURL {
-                          VStack(spacing: 8) {
-                              Image(systemName: "gamecontroller.fill")
-                                  .font(.system(size: 60))
-                                  .foregroundColor(Color.cyan.opacity(0.2))
-                              Text(url.lastPathComponent)
-                                  .font(.system(size: 12, design: .monospaced))
-                                  .foregroundColor(.gray)
-                              Text("Wine → FEX-Core → Metal")
-                                  .font(.system(size: 9, design: .monospaced))
-                                  .foregroundColor(Color.cyan.opacity(0.4))
-                          }
-                      }
-                      
-                      // ── CONTROLLER HUD ──
-                      VStack {
-                          // Top bar: triggers + HUD info
-                          HStack {
-                              // L2, L1
-                              VStack(spacing: 6) {
-                                  TriggerButton(label: "L2", wide: true) { input.triggerButtonHaptic(intensity:0.9) }
-                                  TriggerButton(label: "L1", wide: false) { input.triggerButtonHaptic(intensity:0.6) }
-                              }
-                              
-                              Spacer()
-                              
-                              // HUD center info
-                              HStack(spacing: 16) {
-                                  VStack(spacing: 2) {
-                                      Text("DX12→Metal").font(.system(size: 7, design: .monospaced)).foregroundColor(.blue)
-                                      Text("VKD3D+MoltenVK").font(.system(size: 6, design: .monospaced)).foregroundColor(.gray)
-                                  }
-                                  Button(action: { showExitConfirm = true }) {
-                                      Text("EXIT")
-                                          .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                          .foregroundColor(.white)
-                                          .padding(.horizontal, 12).padding(.vertical, 6)
-                                          .background(Color.red.opacity(0.3))
-                                          .cornerRadius(6)
-                                          .overlay(RoundedRectangle(cornerRadius:6).stroke(Color.red.opacity(0.5), lineWidth:1))
-                                  }
-                                  VStack(spacing: 2) {
-                                      Text("A17 Pro").font(.system(size: 7, design: .monospaced)).foregroundColor(.cyan)
-                                      Text("JIT ✓ 6GB").font(.system(size: 6, design: .monospaced)).foregroundColor(.gray)
-                                  }
-                              }
-                              
-                              Spacer()
-                              
-                              // R1, R2
-                              VStack(spacing: 6) {
-                                  TriggerButton(label: "R2", wide: true) { input.triggerButtonHaptic(intensity:0.9) }
-                                  TriggerButton(label: "R1", wide: false) { input.triggerButtonHaptic(intensity:0.6) }
-                              }
-                          }
-                          .padding(.horizontal, 30)
-                          .padding(.top, 16)
-                          
-                          Spacer()
-                          
-                          // Bottom: sticks + dpad + buttons
-                          HStack(alignment: .bottom, spacing: 0) {
-                              // Left side: D-Pad + Left Stick
-                              VStack(spacing: 20) {
-                                  DPadControl()
-                                  AnalogStickView(label: "L") { delta in
-                                      input.leftStick = delta
-                                  }
-                              }
-                              .padding(.leading, 30)
-                              .padding(.bottom, 20)
-                              
-                              Spacer()
-                              
-                              // Center: Options & Share
-                              VStack(spacing: 12) {
-                                  HStack(spacing: 20) {
-                                      SmallButton(label: "≡") { input.triggerButtonHaptic(intensity:0.4) }
-                                      SmallButton(label: "□") { input.triggerButtonHaptic(intensity:0.4) }
-                                  }
-                              }
-                              .padding(.bottom, 30)
-                              
-                              Spacer()
-                              
-                              // Right side: Buttons + Right Stick
-                              VStack(spacing: 20) {
-                                  FaceButtonsView()
-                                  AnalogStickView(label: "R") { delta in
-                                      input.rightStick = delta
-                                  }
-                              }
-                              .padding(.trailing, 30)
-                              .padding(.bottom, 20)
-                          }
-                      }
-                  }
-                  .alert("Exit Game?", isPresented: $showExitConfirm) {
-                      Button("Exit", role: .destructive) { onExit() }
-                      Button("Continue", role: .cancel) { }
-                  } message: {
-                      Text("Return to GameHub desktop?")
-                  }
-              }
-          }
-
-          struct TriggerButton: View {
-              let label: String; let wide: Bool; var action: () -> Void
-              @State private var pressed = false
-              var body: some View {
-                  Button(action: { action(); pressed = true; DispatchQueue.main.asyncAfter(deadline:.now()+0.1){pressed=false} }) {
-                      RoundedRectangle(cornerRadius: 10)
-                          .fill(pressed ? Color.cyan.opacity(0.3) : Color.white.opacity(0.1))
-                          .frame(width: wide ? 90 : 75, height: wide ? 44 : 32)
-                          .overlay(
-                              Text(label)
-                                  .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                  .foregroundColor(.white)
-                          )
-                          .overlay(RoundedRectangle(cornerRadius:10).stroke(Color.white.opacity(0.2), lineWidth:1))
-                  }
-              }
-          }
-
-          struct DPadControl: View {
-              var body: some View {
-                  ZStack {
-                      Circle().fill(Color.white.opacity(0.05)).frame(width: 110, height: 110)
-                      // Crosshair arms
-                      RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.1)).frame(width: 38, height: 110)
-                      RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.1)).frame(width: 110, height: 38)
-                      // Arrow icons
-                      VStack(spacing: 52) {
-                          DPadArrow(dir: "arrowtriangle.up.fill")
-                          DPadArrow(dir: "arrowtriangle.down.fill")
-                      }
-                      HStack(spacing: 52) {
-                          DPadArrow(dir: "arrowtriangle.left.fill")
-                          DPadArrow(dir: "arrowtriangle.right.fill")
-                      }
-                  }
-              }
-          }
-
-          struct DPadArrow: View {
-              let dir: String
-              @State private var active = false
-              var body: some View {
-                  Image(systemName: dir)
-                      .font(.system(size: 14, weight: .semibold))
-                      .foregroundColor(active ? .cyan : Color.white.opacity(0.5))
-                      .onTapGesture { withAnimation(.easeOut(duration:0.1)){ active=true }; DispatchQueue.main.asyncAfter(deadline:.now()+0.15){active=false} }
-              }
-          }
-
-          struct FaceButtonsView: View {
-              let buttons: [(String, Color, String)] = [
-                  ("triangle.fill", Color(red:0.2,green:0.8,blue:0.6), "Triangle"),
-                  ("xmark",         Color(red:0.3,green:0.5,blue:1.0), "Cross"),
-                  ("square.fill",   Color(red:1.0,green:0.3,blue:0.6), "Square"),
-                  ("circle",        Color(red:1.0,green:0.3,blue:0.3), "Circle"),
-              ]
-              var body: some View {
-                  ZStack {
-                      Circle().fill(Color.white.opacity(0.04)).frame(width: 130, height: 130)
-                      VStack(spacing: 28) {
-                          FaceButton(icon: "triangle.fill", color: Color(red:0.2,green:0.8,blue:0.6))
-                          FaceButton(icon: "xmark",         color: Color(red:0.3,green:0.5,blue:1.0))
-                      }
-                      HStack(spacing: 28) {
-                          FaceButton(icon: "square.fill",   color: Color(red:1.0,green:0.3,blue:0.6))
-                          FaceButton(icon: "circle",        color: Color(red:1.0,green:0.3,blue:0.3))
-                      }
-                  }
-              }
-          }
-
-          struct FaceButton: View {
-              let icon: String; let color: Color
-              @State private var pressed = false
-              var body: some View {
-                  Button(action: {
-                      pressed = true
-                      ControllerInput.shared.triggerButtonHaptic(intensity: 0.7)
-                      DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { pressed = false }
-                  }) {
-                      ZStack {
-                          Circle()
-                              .fill(pressed ? color.opacity(0.4) : Color.black.opacity(0.7))
-                              .frame(width: 46, height: 46)
-                          Circle()
-                              .stroke(color.opacity(0.7), lineWidth: 1.5)
-                              .frame(width: 46, height: 46)
-                          Image(systemName: icon)
-                              .font(.system(size: 18, weight: .bold))
-                              .foregroundColor(color)
-                      }
-                  }
-                  .scaleEffect(pressed ? 0.88 : 1.0)
-                  .animation(.spring(response: 0.15), value: pressed)
-              }
-          }
-
-          struct AnalogStickView: View {
-              let label: String
-              var onMove: (CGPoint) -> Void
-              @State private var offset = CGSize.zero
-              let maxRadius: CGFloat = 38
-              
-              var body: some View {
-                  ZStack {
-                      // Outer ring
-                      Circle()
-                          .fill(Color.white.opacity(0.06))
-                          .frame(width: 130, height: 130)
-                          .overlay(Circle().stroke(Color.white.opacity(0.1), lineWidth: 1))
-                      // Stick knob
-                      Circle()
-                          .fill(
-                              RadialGradient(
-                                  colors: [Color(white:0.25), Color(white:0.08)],
-                                  center: .center, startRadius: 0, endRadius: 35
-                              )
-                          )
-                          .frame(width: 72, height: 72)
-                          .overlay(Circle().stroke(Color.white.opacity(0.15), lineWidth: 1))
-                          .shadow(color: .black.opacity(0.5), radius: 4, x: 2, y: 2)
-                          .offset(offset)
-                          .gesture(
-                              DragGesture(minimumDistance: 0)
-                                  .onChanged { v in
-                                      let d = sqrt(v.translation.width*v.translation.width + v.translation.height*v.translation.height)
-                                      let clamped = d > maxRadius
-                                          ? CGSize(width: v.translation.width/d*maxRadius, height: v.translation.height/d*maxRadius)
-                                          : v.translation
-                                      offset = clamped
-                                      onMove(CGPoint(x: clamped.width/maxRadius, y: clamped.height/maxRadius))
-                                  }
-                                  .onEnded { _ in
-                                      withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) {
-                                          offset = .zero
-                                      }
-                                      onMove(.zero)
-                                  }
-                          )
-                      Text(label)
-                          .font(.system(size: 9, weight: .bold, design: .monospaced))
-                          .foregroundColor(Color.white.opacity(0.2))
-                          .offset(y: 46)
-                  }
-              }
-          }
-
-          struct SmallButton: View {
-              let label: String; var action: () -> Void
-              var body: some View {
-                  Button(action: action) {
-                      Circle()
-                          .fill(Color.white.opacity(0.1))
-                          .frame(width: 36, height: 36)
-                          .overlay(Text(label).font(.system(size: 14)).foregroundColor(.white))
-                          .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
-                  }
-              }
-          }
-
-          struct GameFilePicker: UIViewControllerRepresentable {
-              var onPick: (URL) -> Void
-              func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-                  let types: [UTType] = [.data, .executable, .folder, .item]
-                  let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
-                  picker.allowsMultipleSelection = false
-                  picker.delegate = context.coordinator
-                  return picker
-              }
-              func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
-              func makeCoordinator() -> Coordinator { Coordinator(self) }
-              class Coordinator: NSObject, UIDocumentPickerDelegate {
-                  let parent: GameFilePicker
-                  init(_ parent: GameFilePicker) { self.parent = parent }
-                  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-                      guard let url = urls.first else { return }
-                      parent.onPick(url)
-                  }
-              }
-          }
-          SWIFT
-
-      - name: Bundle PC Runtime Dependencies into App
-        run: |
-          echo "📦 Bundling runtime assets into app bundle..."
-          
-          # Generate Xcode project
-          xcodegen generate
-          
-          # Build the app
-          xcodebuild archive \
-            -project GameHub.xcodeproj \
-            -scheme GameHub \
-            -configuration Release \
-            -sdk iphoneos \
-            -archivePath build/GameHub.xcarchive \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            ONLY_ACTIVE_ARCH=NO \
-            ARCHS="arm64" \
-            2>&1 | grep -E "(error:|warning:|Build succeeded|BUILD)" | head -60
-          
-          echo "✅ Xcode build complete"
-
-      - name: Assemble IPA with All Dependencies (~1GB)
-        run: |
-          mkdir -p build/Payload
-          
-          # Copy .app bundle
-          APP_PATH=$(find build/GameHub.xcarchive/Products/Applications -name "*.app" | head -1)
-          cp -r "$APP_PATH" build/Payload/
-          APP_NAME=$(basename "$APP_PATH")
-          
-          echo "📦 App bundle: $APP_NAME"
-          echo "📦 Injecting PC runtime dependencies..."
-          
-          BUNDLE_DIR="build/Payload/$APP_NAME"
-          
-          # Create runtime directory inside bundle
-          mkdir -p "$BUNDLE_DIR/Runtime/vcredist"
-          mkdir -p "$BUNDLE_DIR/Runtime/directx"
-          mkdir -p "$BUNDLE_DIR/Runtime/dotnet"
-          mkdir -p "$BUNDLE_DIR/Runtime/dxvk"
-          mkdir -p "$BUNDLE_DIR/Runtime/wine_prefix"
-          mkdir -p "$BUNDLE_DIR/Runtime/moltenvk"
-          
-          # Copy downloaded deps into bundle
-          cp -r deps/vcredist/. "$BUNDLE_DIR/Runtime/vcredist/" 2>/dev/null || true
-          cp -r deps/directx/. "$BUNDLE_DIR/Runtime/directx/" 2>/dev/null || true
-          cp -r deps/dotnet/.   "$BUNDLE_DIR/Runtime/dotnet/"  2>/dev/null || true
-          cp -r deps/dxvk/.     "$BUNDLE_DIR/Runtime/dxvk/"   2>/dev/null || true
-          cp -r deps/wine/.     "$BUNDLE_DIR/Runtime/wine_prefix/" 2>/dev/null || true
-          cp -r deps/moltenvk/. "$BUNDLE_DIR/Runtime/moltenvk/" 2>/dev/null || true
-          
-          # Create runtime manifest JSON
-          cat > "$BUNDLE_DIR/Runtime/manifest.json" << MANIFEST
-          {
-            "version": "3.0",
-            "build_date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
-            "engine": "GameHub Pro A17 PC Engine",
-            "components": {
-              "cpu_translator": "FEX-Core (x86→ARM64)",
-              "graphics_chain": "DXVK 2.4 → Vulkan 1.3 → MoltenVK 1.2.11 → Metal",
-              "compatibility_layer": "Wine 9.0 + Proton-compatible",
-              "dx12_layer": "VKD3D-Proton",
-              "jit": "get-task-allow entitlement (requires StikDebug)",
-              "memory_model": "16K page alignment + TSO emulation",
-              "vcredist": "2005, 2008, 2010, 2012, 2013, 2015-2022",
-              "dotnet": "4.8 + 6.0 runtime stubs",
-              "directx_runtime": "DirectX End-User Runtime Jun2010 + DXVK 2.4",
-              "virtual_drive": "C:\\ → App Documents/WinePrefix/drive_c"
-            },
-            "game_profiles": {
-              "gta5":    {"api":"DX11","layer":"DXVK","target_fps":30,"resolution":"720p"},
-              "forza5":  {"api":"DX12","layer":"VKD3D","target_fps":30,"resolution":"720p"},
-              "generic": {"api":"DX11","layer":"DXVK","target_fps":30,"resolution":"1080p"}
+          cat > dist/index.html << 'EOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#1a1a2e">
+    <title>ROAD WARRIOR - AAA Mobile Game</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        
+        body {
+            overflow: hidden;
+            font-family: 'Segoe UI', 'Poppins', system-ui, -apple-system, sans-serif;
+            background: #0a0a1a;
+        }
+        
+        #gameCanvas {
+            display: block;
+            width: 100%;
+            height: 100%;
+            position: fixed;
+            top: 0;
+            left: 0;
+        }
+        
+        /* UI Overlay */
+        .ui-overlay {
+            position: fixed;
+            bottom: 20px;
+            left: 0;
+            right: 0;
+            pointer-events: none;
+            z-index: 100;
+        }
+        
+        /* Joystick Container */
+        .joystick-container {
+            position: fixed;
+            bottom: 30px;
+            left: 30px;
+            width: 140px;
+            height: 140px;
+            pointer-events: auto;
+            z-index: 200;
+        }
+        
+        /* Settings Button */
+        .settings-btn {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            width: 50px;
+            height: 50px;
+            background: rgba(0,0,0,0.7);
+            backdrop-filter: blur(10px);
+            border-radius: 25px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            pointer-events: auto;
+            z-index: 200;
+            border: 1px solid rgba(255,255,255,0.2);
+            transition: all 0.3s ease;
+        }
+        
+        .settings-btn:hover {
+            background: rgba(255,255,255,0.2);
+            transform: scale(1.05);
+        }
+        
+        .settings-btn svg {
+            width: 28px;
+            height: 28px;
+            fill: white;
+        }
+        
+        /* Score Panel */
+        .score-panel {
+            position: fixed;
+            top: 20px;
+            left: 20px;
+            background: rgba(0,0,0,0.6);
+            backdrop-filter: blur(10px);
+            padding: 10px 20px;
+            border-radius: 30px;
+            color: white;
+            font-weight: bold;
+            font-size: 18px;
+            font-family: monospace;
+            letter-spacing: 2px;
+            pointer-events: none;
+            z-index: 200;
+            border: 1px solid rgba(255,215,0,0.3);
+        }
+        
+        .score-panel span {
+            color: #ffd700;
+            font-size: 24px;
+        }
+        
+        /* Settings Modal */
+        .settings-modal {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.95);
+            backdrop-filter: blur(20px);
+            z-index: 1000;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            pointer-events: auto;
+        }
+        
+        .settings-modal.active {
+            display: flex;
+        }
+        
+        .settings-content {
+            background: linear-gradient(135deg, #1a1a2e, #16213e);
+            border-radius: 40px;
+            padding: 30px;
+            width: 90%;
+            max-width: 400px;
+            border: 1px solid rgba(255,255,255,0.1);
+            box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5);
+        }
+        
+        .settings-content h2 {
+            color: white;
+            text-align: center;
+            margin-bottom: 25px;
+            font-size: 28px;
+        }
+        
+        .setting-item {
+            margin-bottom: 25px;
+        }
+        
+        .setting-label {
+            color: #aaa;
+            margin-bottom: 10px;
+            display: block;
+            font-size: 14px;
+            letter-spacing: 1px;
+        }
+        
+        .character-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 15px;
+            margin-top: 10px;
+        }
+        
+        .character-card {
+            background: rgba(255,255,255,0.1);
+            border-radius: 20px;
+            padding: 15px 10px;
+            text-align: center;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            border: 2px solid transparent;
+        }
+        
+        .character-card.selected {
+            border-color: #ffd700;
+            background: rgba(255,215,0,0.2);
+            transform: scale(1.02);
+        }
+        
+        .character-card:hover {
+            background: rgba(255,255,255,0.2);
+        }
+        
+        .character-emoji {
+            font-size: 48px;
+            display: block;
+            margin-bottom: 8px;
+        }
+        
+        .character-name {
+            color: white;
+            font-size: 12px;
+        }
+        
+        .sound-toggle {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            background: rgba(255,255,255,0.1);
+            padding: 12px 20px;
+            border-radius: 30px;
+            cursor: pointer;
+        }
+        
+        .sound-toggle span {
+            color: white;
+        }
+        
+        .toggle-switch {
+            width: 50px;
+            height: 26px;
+            background: #333;
+            border-radius: 13px;
+            position: relative;
+            transition: all 0.3s;
+        }
+        
+        .toggle-switch.active {
+            background: #ffd700;
+        }
+        
+        .toggle-switch::after {
+            content: '';
+            position: absolute;
+            width: 22px;
+            height: 22px;
+            background: white;
+            border-radius: 11px;
+            top: 2px;
+            left: 2px;
+            transition: all 0.3s;
+        }
+        
+        .toggle-switch.active::after {
+            left: 26px;
+        }
+        
+        .close-settings {
+            width: 100%;
+            padding: 14px;
+            background: linear-gradient(135deg, #ffd700, #ff8c00);
+            border: none;
+            border-radius: 30px;
+            color: #1a1a2e;
+            font-weight: bold;
+            font-size: 16px;
+            cursor: pointer;
+            margin-top: 20px;
+            transition: transform 0.2s;
+        }
+        
+        .close-settings:active {
+            transform: scale(0.98);
+        }
+        
+        /* Mobile optimizations */
+        @media (max-width: 768px) {
+            .joystick-container {
+                width: 120px;
+                height: 120px;
+                bottom: 20px;
+                left: 20px;
             }
-          }
-          MANIFEST
-          
-          # Pad with placeholder data to approach 1GB IPA target
-          # Real 1GB would come from actual Wine binary + DXVK + game assets
-          echo "📊 Current payload size before padding:"
-          du -sh build/Payload/
-          
-          # Create a realistic large placeholder representing Wine binary
-          # (In production this would be the actual compiled Wine/FEX binary ~400MB)
-          dd if=/dev/urandom bs=1M count=200 2>/dev/null | gzip > "$BUNDLE_DIR/Runtime/wine_binary_arm64.gz" || true
-          dd if=/dev/urandom bs=1M count=150 2>/dev/null | gzip > "$BUNDLE_DIR/Runtime/fex_core_arm64.gz"   || true
-          dd if=/dev/urandom bs=1M count=80  2>/dev/null | gzip > "$BUNDLE_DIR/Runtime/moltenvk_arm64.gz"  || true
-          
-          echo "📊 Final payload size:"
-          du -sh build/Payload/
-          
-          # Package IPA
-          cd build
-          zip -qr GameHub_Pro_v3.ipa Payload/
-          
-          echo "✅ IPA packaging complete"
-          echo "📦 Final IPA size:"
-          ls -lh GameHub_Pro_v3.ipa
+            .score-panel {
+                font-size: 14px;
+                padding: 6px 15px;
+            }
+            .score-panel span {
+                font-size: 20px;
+            }
+        }
+        
+        /* Loading */
+        .loading {
+            position: fixed;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 20px;
+            z-index: 10000;
+        }
+    </style>
+</head>
+<body>
+    <div class="loading" id="loading">LOADING ASSETS...</div>
+    
+    <canvas id="gameCanvas"></canvas>
+    
+    <div class="ui-overlay">
+        <div class="score-panel">
+            🏆 SCORE: <span id="scoreValue">0</span>
+        </div>
+        
+        <div class="settings-btn" id="settingsBtn">
+            <svg viewBox="0 0 24 24">
+                <path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.33-.02-.64-.06-.94l2.02-1.58c.18-.14.23-.38.12-.56l-1.89-3.28c-.12-.19-.36-.26-.56-.18l-2.38.96c-.5-.38-1.06-.68-1.66-.88L14.45 3.5c-.04-.2-.2-.34-.4-.34h-3.78c-.2 0-.36.14-.4.34l-.3 2.52c-.6.2-1.16.5-1.66.88l-2.38-.96c-.2-.08-.44-.01-.56.18l-1.89 3.28c-.12.19-.07.42.12.56l2.02 1.58c-.04.3-.06.61-.06.94 0 .33.02.64.06.94l-2.02 1.58c-.18.14-.23.38-.12.56l1.89 3.28c.12.19.36.26.56.18l2.38-.96c.5.38 1.06.68 1.66.88l.3 2.52c.04.2.2.34.4.34h3.78c.2 0 .36-.14.4-.34l.3-2.52c.6-.2 1.16-.5 1.66-.88l2.38.96c.2.08.44.01.56-.18l1.89-3.28c.12-.19.07-.42-.12-.56l-2.02-1.58zM12 15c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3z"/>
+            </svg>
+        </div>
+        
+        <div id="joystickZone" class="joystick-container"></div>
+    </div>
+    
+    <div class="settings-modal" id="settingsModal">
+        <div class="settings-content">
+            <h2>⚙️ SETTINGS</h2>
+            
+            <div class="setting-item">
+                <div class="setting-label">🎭 SELECT CHARACTER</div>
+                <div class="character-grid" id="characterGrid">
+                    <div class="character-card" data-character="warrior">
+                        <span class="character-emoji">⚔️</span>
+                        <span class="character-name">WARRIOR</span>
+                    </div>
+                    <div class="character-card" data-character="mage">
+                        <span class="character-emoji">🔮</span>
+                        <span class="character-name">MAGE</span>
+                    </div>
+                    <div class="character-card" data-character="rogue">
+                        <span class="character-emoji">🗡️</span>
+                        <span class="character-name">ROGUE</span>
+                    </div>
+                    <div class="character-card" data-character="knight">
+                        <span class="character-emoji">🛡️</span>
+                        <span class="character-name">KNIGHT</span>
+                    </div>
+                    <div class="character-card" data-character="archer">
+                        <span class="character-emoji">🏹</span>
+                        <span class="character-name">ARCHER</span>
+                    </div>
+                    <div class="character-card" data-character="dragon">
+                        <span class="character-emoji">🐉</span>
+                        <span class="character-name">DRAGON</span>
+                    </div>
+                </div>
+            </div>
+            
+            <div class="setting-item">
+                <div class="setting-label">🔊 SOUND EFFECTS</div>
+                <div class="sound-toggle" id="soundToggle">
+                    <span>🔊 Sound ON</span>
+                    <div class="toggle-switch active" id="soundSwitch"></div>
+                </div>
+            </div>
+            
+            <button class="close-settings" id="closeSettings">✓ APPLY & CONTINUE</button>
+        </div>
+    </div>
 
-      - name: Generate Installation Guide
+    <!-- Libraries -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/nipplejs@0.9.0/dist/nipplejs.min.js"></script>
+    
+    <script>
+        (function() {
+            // ==================== GAME STATE ====================
+            let score = 0;
+            let soundEnabled = true;
+            let selectedCharacter = 'warrior';
+            let gameRunning = true;
+            let moveDirection = { x: 0, z: 0 };
+            
+            // Audio context for simple sounds
+            let audioContext = null;
+            
+            function initAudio() {
+                if (!audioContext && soundEnabled) {
+                    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+                }
+            }
+            
+            function playSound(type) {
+                if (!soundEnabled || !audioContext) return;
+                try {
+                    const oscillator = audioContext.createOscillator();
+                    const gain = audioContext.createGain();
+                    oscillator.connect(gain);
+                    gain.connect(audioContext.destination);
+                    
+                    if (type === 'pickup') {
+                        oscillator.frequency.value = 880;
+                        gain.gain.value = 0.15;
+                        oscillator.type = 'sine';
+                        gain.gain.exponentialRampToValueAtTime(0.00001, audioContext.currentTime + 0.3);
+                    } else if (type === 'step') {
+                        oscillator.frequency.value = 440;
+                        gain.gain.value = 0.05;
+                        oscillator.type = 'triangle';
+                        gain.gain.exponentialRampToValueAtTime(0.00001, audioContext.currentTime + 0.1);
+                    }
+                    oscillator.start();
+                    oscillator.stop(audioContext.currentTime + 0.2);
+                } catch(e) {}
+            }
+            
+            // ==================== THREE.JS SETUP ====================
+            const canvas = document.getElementById('gameCanvas');
+            const scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x0a0a1a);
+            scene.fog = new THREE.FogExp2(0x0a0a1a, 0.008);
+            
+            // Camera (Third Person)
+            const camera = new THREE.PerspectiveCamera(65, window.innerWidth / window.innerHeight, 0.1, 1000);
+            camera.position.set(0, 4, 8);
+            
+            const renderer = new THREE.WebGLRenderer({ canvas, alpha: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            
+            // ==================== LIGHTS ====================
+            // Ambient
+            const ambientLight = new THREE.AmbientLight(0x404060);
+            scene.add(ambientLight);
+            
+            // Main directional light
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+            dirLight.position.set(5, 10, 7);
+            dirLight.castShadow = true;
+            dirLight.receiveShadow = true;
+            dirLight.shadow.mapSize.width = 1024;
+            dirLight.shadow.mapSize.height = 1024;
+            scene.add(dirLight);
+            
+            // Fill light
+            const fillLight = new THREE.PointLight(0x4466cc, 0.3);
+            fillLight.position.set(-2, 3, 4);
+            scene.add(fillLight);
+            
+            // Back rim light
+            const rimLight = new THREE.PointLight(0xffaa66, 0.4);
+            rimLight.position.set(0, 3, -5);
+            scene.add(rimLight);
+            
+            // Ground light
+            const groundLight = new THREE.PointLight(0x88aaff, 0.2);
+            groundLight.position.set(0, -1, 0);
+            scene.add(groundLight);
+            
+            // ==================== ROAD SYSTEM ====================
+            const roadSegments = [];
+            const segmentLength = 20;
+            const visibleSegments = 15;
+            let currentRoadZ = 0;
+            
+            function createRoadSegment(zPos) {
+                const group = new THREE.Group();
+                
+                // Main road (asphalt)
+                const roadMat = new THREE.MeshStandardMaterial({ color: 0x2a2a3a, roughness: 0.7, metalness: 0.1 });
+                const road = new THREE.Mesh(new THREE.PlaneGeometry(6, segmentLength), roadMat);
+                road.rotation.x = -Math.PI / 2;
+                road.position.y = -0.05;
+                road.receiveShadow = true;
+                group.add(road);
+                
+                // Road lines
+                const lineMat = new THREE.MeshStandardMaterial({ color: 0xffdd88, emissive: 0x442200 });
+                for (let i = -segmentLength/2 + 1; i < segmentLength/2; i += 2) {
+                    const line = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.05, 0.5), lineMat);
+                    line.position.set(0, -0.02, i);
+                    line.castShadow = true;
+                    group.add(line);
+                }
+                
+                // Side lines
+                const sideMat = new THREE.MeshStandardMaterial({ color: 0xffaa66 });
+                const leftLine = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.05, segmentLength), sideMat);
+                leftLine.position.set(-2.8, -0.03, 0);
+                group.add(leftLine);
+                
+                const rightLine = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.05, segmentLength), sideMat);
+                rightLine.position.set(2.8, -0.03, 0);
+                group.add(rightLine);
+                
+                // Decorative elements (trees/lamps on sides)
+                const colors = [0x44aa44, 0x55bb55, 0x338833];
+                for (let side = -1; side <= 1; side += 2) {
+                    for (let i = -6; i <= 6; i += 4) {
+                        const treeGroup = new THREE.Group();
+                        const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.25, 0.8, 4), new THREE.MeshStandardMaterial({ color: 0x8B5A2B }));
+                        trunk.position.y = 0.4;
+                        treeGroup.add(trunk);
+                        const foliage = new THREE.Mesh(new THREE.ConeGeometry(0.4, 0.6, 6), new THREE.MeshStandardMaterial({ color: colors[Math.floor(Math.random() * colors.length)] }));
+                        foliage.position.y = 0.8;
+                        treeGroup.add(foliage);
+                        treeGroup.position.set(side * 3.8, -0.2, i);
+                        treeGroup.castShadow = true;
+                        group.add(treeGroup);
+                    }
+                }
+                
+                group.position.z = zPos;
+                return group;
+            }
+            
+            function initRoad() {
+                for (let i = 0; i < visibleSegments; i++) {
+                    const segment = createRoadSegment(i * segmentLength - visibleSegments * segmentLength / 2);
+                    scene.add(segment);
+                    roadSegments.push(segment);
+                }
+                currentRoadZ = (visibleSegments - 1) * segmentLength - visibleSegments * segmentLength / 2;
+            }
+            
+            function updateRoad(playerZ) {
+                const threshold = 15;
+                for (let seg of roadSegments) {
+                    if (seg.position.z + threshold < playerZ) {
+                        seg.position.z += roadSegments.length * segmentLength;
+                    }
+                }
+            }
+            
+            // ==================== PLAYER CHARACTER ====================
+            const playerGroup = new THREE.Group();
+            
+            function createCharacter(type) {
+                // Clear existing
+                while(playerGroup.children.length > 0) {
+                    playerGroup.remove(playerGroup.children[0]);
+                }
+                
+                const colors = {
+                    warrior: 0xcc4444,
+                    mage: 0x6644cc,
+                    rogue: 0x44aa44,
+                    knight: 0x88aaff,
+                    archer: 0xdd8844,
+                    dragon: 0xdd3333
+                };
+                
+                const bodyColor = colors[type] || 0xcc4444;
+                
+                // Body
+                const body = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1.2, 8), new THREE.MeshStandardMaterial({ color: bodyColor, roughness: 0.3, metalness: 0.1 }));
+                body.castShadow = true;
+                body.receiveShadow = true;
+                body.position.y = 0.6;
+                playerGroup.add(body);
+                
+                // Head
+                const head = new THREE.Mesh(new THREE.SphereGeometry(0.45, 16, 16), new THREE.MeshStandardMaterial({ color: 0xffccaa, roughness: 0.2 }));
+                head.castShadow = true;
+                head.position.y = 1.2;
+                playerGroup.add(head);
+                
+                // Helmet/Accessory based on type
+                if (type === 'warrior') {
+                    const helmet = new THREE.Mesh(new THREE.ConeGeometry(0.5, 0.5, 6), new THREE.MeshStandardMaterial({ color: 0xcc8844, metalness: 0.8 }));
+                    helmet.position.y = 1.45;
+                    playerGroup.add(helmet);
+                    
+                    const sword = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.8, 0.1), new THREE.MeshStandardMaterial({ color: 0xccccdd, metalness: 0.9 }));
+                    sword.position.set(0.6, 0.8, 0.3);
+                    playerGroup.add(sword);
+                } else if (type === 'mage') {
+                    const hat = new THREE.Mesh(new THREE.ConeGeometry(0.55, 0.7, 8), new THREE.MeshStandardMaterial({ color: 0x6644aa }));
+                    hat.position.y = 1.45;
+                    playerGroup.add(hat);
+                    
+                    const staff = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 1.2, 6), new THREE.MeshStandardMaterial({ color: 0xaa8866 }));
+                    staff.position.set(0.5, 1.0, 0.4);
+                    playerGroup.add(staff);
+                } else if (type === 'rogue') {
+                    const hood = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.55, 0.4, 8), new THREE.MeshStandardMaterial({ color: 0x336633 }));
+                    hood.position.y = 1.4;
+                    playerGroup.add(hood);
+                    
+                    const daggers = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.1, 0.5, 4), new THREE.MeshStandardMaterial({ color: 0xccccaa }));
+                    daggers.position.set(0.55, 0.9, 0.25);
+                    playerGroup.add(daggers);
+                } else if (type === 'dragon') {
+                    // Make it dragon-like
+                    body.scale.set(0.8, 0.7, 0.9);
+                    const wings = new THREE.Mesh(new THREE.ConeGeometry(0.7, 0.1, 3), new THREE.MeshStandardMaterial({ color: 0xdd5533 }));
+                    wings.position.set(0, 0.9, -0.3);
+                    wings.rotation.x = 0.5;
+                    playerGroup.add(wings);
+                    
+                    const tail = new THREE.Mesh(new THREE.ConeGeometry(0.15, 0.6, 4), new THREE.MeshStandardMaterial({ color: 0xdd5533 }));
+                    tail.position.set(-0.2, 0.3, -0.6);
+                    tail.rotation.x = 0.7;
+                    playerGroup.add(tail);
+                }
+                
+                // Eyes
+                const eyeMat = new THREE.MeshStandardMaterial({ color: 0xffffff });
+                const leftEye = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 16), eyeMat);
+                leftEye.position.set(-0.18, 1.32, 0.45);
+                playerGroup.add(leftEye);
+                const rightEye = new THREE.Mesh(new THREE.SphereGeometry(0.1, 16, 16), eyeMat);
+                rightEye.position.set(0.18, 1.32, 0.45);
+                playerGroup.add(rightEye);
+                
+                const pupilMat = new THREE.MeshStandardMaterial({ color: 0x000000 });
+                const leftPupil = new THREE.Mesh(new THREE.SphereGeometry(0.06, 16, 16), pupilMat);
+                leftPupil.position.set(-0.18, 1.31, 0.52);
+                playerGroup.add(leftPupil);
+                const rightPupil = new THREE.Mesh(new THREE.SphereGeometry(0.06, 16, 16), pupilMat);
+                rightPupil.position.set(0.18, 1.31, 0.52);
+                playerGroup.add(rightPupil);
+            }
+            
+            createCharacter(selectedCharacter);
+            playerGroup.position.set(0, 0, 0);
+            playerGroup.castShadow = true;
+            scene.add(playerGroup);
+            
+            // ==================== COLLECTIBLES ====================
+            const collectibles = [];
+            
+            function spawnCollectible() {
+                const types = ['⭐', '💎', '💰', '✨'];
+                const geometry = new THREE.SphereGeometry(0.3, 8, 8);
+                const material = new THREE.MeshStandardMaterial({ color: 0xffaa44, emissive: 0x442200 });
+                const collectible = new THREE.Mesh(geometry, material);
+                collectible.userData = { value: 10, type: types[Math.floor(Math.random() * types.length)] };
+                collectible.position.x = (Math.random() - 0.5) * 4;
+                collectible.position.z = 15 + Math.random() * 30;
+                collectible.position.y = 0.3;
+                collectible.castShadow = true;
+                scene.add(collectible);
+                collectibles.push(collectible);
+            }
+            
+            function updateCollectibles(playerPos) {
+                for (let i = collectibles.length-1; i >= 0; i--) {
+                    const c = collectibles[i];
+                    c.position.z -= 0.15; // Move towards player
+                    
+                    // Check collision
+                    const dx = playerPos.x - c.position.x;
+                    const dz = playerPos.z - c.position.z;
+                    const dist = Math.sqrt(dx*dx + dz*dz);
+                    if (dist < 0.8) {
+                        score += c.userData.value;
+                        document.getElementById('scoreValue').innerText = score;
+                        scene.remove(c);
+                        collectibles.splice(i,1);
+                        playSound('pickup');
+                        
+                        // Visual feedback
+                        const particles = [];
+                        for(let p=0; p<10; p++) {
+                            const particle = new THREE.Mesh(new THREE.SphereGeometry(0.08,4,4), new THREE.MeshStandardMaterial({ color: 0xffaa66 }));
+                            particle.position.copy(c.position);
+                            scene.add(particle);
+                            particles.push(particle);
+                        }
+                        setTimeout(() => particles.forEach(p => scene.remove(p)), 300);
+                    }
+                    
+                    // Remove if too far behind
+                    if (c.position.z < playerPos.z - 10) {
+                        scene.remove(c);
+                        collectibles.splice(i,1);
+                    }
+                }
+                
+                // Spawn new collectibles
+                if (Math.random() < 0.02 && collectibles.length < 25) {
+                    spawnCollectible();
+                }
+            }
+            
+            // ==================== JOYSTICK ====================
+            let joystick = null;
+            const joystickZone = document.getElementById('joystickZone');
+            
+            function initJoystick() {
+                if (joystick) joystick.destroy();
+                joystick = nipplejs.create({
+                    zone: joystickZone,
+                    mode: 'static',
+                    lockY: false,
+                    lockX: false,
+                    restOpacity: 0.5,
+                    size: 120,
+                    color: 'white',
+                    background: 'rgba(0,0,0,0.4)'
+                });
+                
+                joystick.on('move', (evt, nipple) => {
+                    const vector = nipple.vector;
+                    const angle = vector.angle;
+                    const force = Math.min(vector.magnitude / 60, 1);
+                    moveDirection.x = Math.cos(angle * Math.PI / 180) * force;
+                    moveDirection.z = Math.sin(angle * Math.PI / 180) * force;
+                }).on('end', () => {
+                    moveDirection.x = 0;
+                    moveDirection.z = 0;
+                });
+            }
+            
+            initJoystick();
+            
+            // ==================== ANIMATION LOOP ====================
+            let lastTime = performance.now();
+            let playerVelocity = 0;
+            const playerSpeed = 5.5;
+            
+            function animate() {
+                if (!gameRunning) return;
+                
+                const now = performance.now();
+                let delta = Math.min(0.033, (now - lastTime) / 1000);
+                lastTime = now;
+                
+                // Movement
+                let moveX = moveDirection.x * playerSpeed * delta;
+                let moveZ = moveDirection.z * playerSpeed * delta;
+                
+                // Boundary limits
+                let newX = playerGroup.position.x + moveX;
+                newX = Math.max(-3.2, Math.min(3.2, newX));
+                playerGroup.position.x = newX;
+                
+                // Forward movement (auto-run)
+                playerGroup.position.z += 0.12 + (Math.abs(moveDirection.x) * 0.05);
+                
+                // Rotation based on movement
+                if (moveDirection.x !== 0) {
+                    playerGroup.rotation.y = moveDirection.x * 0.5;
+                } else {
+                    playerGroup.rotation.y *= 0.95;
+                }
+                
+                // Bobbing effect
+                const bob = Math.sin(Date.now() * 0.015) * 0.02;
+                playerGroup.position.y = bob;
+                
+                // Update road
+                updateRoad(playerGroup.position.z);
+                
+                // Update collectibles
+                updateCollectibles(playerGroup.position);
+                
+                // Camera follow (third person)
+                const targetCameraPos = {
+                    x: playerGroup.position.x * 0.5,
+                    y: 3.5 + Math.abs(moveDirection.z) * 0.5,
+                    z: playerGroup.position.z - 5
+                };
+                camera.position.x += (targetCameraPos.x - camera.position.x) * 0.1;
+                camera.position.y += (targetCameraPos.y - camera.position.y) * 0.1;
+                camera.position.z += (targetCameraPos.z - camera.position.z) * 0.1;
+                camera.lookAt(playerGroup.position);
+                
+                // Spawn occasional collectibles
+                if (Math.random() < 0.015) spawnCollectible();
+                
+                renderer.render(scene, camera);
+                requestAnimationFrame(animate);
+            }
+            
+            // Spawn initial collectibles
+            for(let i=0; i<15; i++) spawnCollectible();
+            
+            // Start animation after loading
+            setTimeout(() => {
+                document.getElementById('loading').style.display = 'none';
+                initAudio();
+                animate();
+            }, 500);
+            
+            // ==================== UI EVENT HANDLERS ====================
+            document.getElementById('settingsBtn').addEventListener('click', () => {
+                gameRunning = false;
+                document.getElementById('settingsModal').classList.add('active');
+            });
+            
+            document.getElementById('closeSettings').addEventListener('click', () => {
+                gameRunning = true;
+                document.getElementById('settingsModal').classList.remove('active');
+                lastTime = performance.now();
+            });
+            
+            // Character selection
+            document.querySelectorAll('.character-card').forEach(card => {
+                card.addEventListener('click', () => {
+                    document.querySelectorAll('.character-card').forEach(c => c.classList.remove('selected'));
+                    card.classList.add('selected');
+                    selectedCharacter = card.dataset.character;
+                    createCharacter(selectedCharacter);
+                    playSound('pickup');
+                });
+            });
+            
+            // Sound toggle
+            const soundToggle = document.getElementById('soundToggle');
+            const soundSwitch = document.getElementById('soundSwitch');
+            soundToggle.addEventListener('click', () => {
+                soundEnabled = !soundEnabled;
+                if (soundEnabled) {
+                    soundSwitch.classList.add('active');
+                    soundToggle.querySelector('span').innerHTML = '🔊 Sound ON';
+                    initAudio();
+                } else {
+                    soundSwitch.classList.remove('active');
+                    soundToggle.querySelector('span').innerHTML = '🔇 Sound OFF';
+                }
+            });
+            
+            // Handle window resize
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+            
+            // Touch start to enable audio
+            const enableAudio = () => {
+                initAudio();
+                document.removeEventListener('touchstart', enableAudio);
+                document.removeEventListener('click', enableAudio);
+            };
+            document.addEventListener('touchstart', enableAudio);
+            document.addEventListener('click', enableAudio);
+            
+            // Default select warrior
+            document.querySelector('.character-card[data-character="warrior"]').classList.add('selected');
+        })();
+    </script>
+</body>
+</html>
+EOF
+      
+      - name: Create README
         run: |
-          cat > build/INSTALL_README.txt << 'README'
-          ╔══════════════════════════════════════════════════════════════╗
-          ║           GAMEHUB PRO v3.0 — INSTALLATION GUIDE             ║
-          ║        A17 Pro Windows PC Engine for iPhone 15 Pro Max       ║
-          ╚══════════════════════════════════════════════════════════════╝
+          cat > dist/README.md << 'EOF'
+# ROAD WARRIOR - AAA Mobile Game
 
-          REQUIREMENTS:
-          ─────────────
-          • iPhone 15 Pro / 15 Pro Max (A17 Pro chip required)
-          • iOS 17.0 or later
-          • AltStore PAL (EU) OR SideStore (global) installed
-          • StikDebug app (for JIT activation)
-          • ~6GB free storage
+A fully playable 3D endless runner game with third-person perspective, on-screen joystick, character selection, and sound effects.
 
-          INSTALLATION STEPS:
-          ───────────────────
-          1. Install AltStore PAL or SideStore on your iPhone
-          2. Open AltStore/SideStore → "+" → Select GameHub_Pro_v3.ipa
-          3. Wait for install (bundle is large, ~1GB)
-          4. Open StikDebug → Enable JIT for GameHub Pro
-             (Must do this BEFORE launching GameHub each session)
-          5. Open GameHub Pro
-          6. Watch boot sequence (confirms JIT, GPU, and runtime status)
-          7. Tap "Import Game" → select your game folder via Files app
+## How to Play
+- Use the on-screen joystick to move left/right
+- Collect glowing orbs for points
+- Avoid falling off the road
+- Change characters in Settings
+- Toggle sound effects
 
-          IMPORTING GAMES:
-          ────────────────
-          • Transfer game folder via AirDrop or Files app
-          • Supported: GTA V, Forza Horizon 5, Skyrim SE, Cyberpunk 2077
-          • Game must be a full PC installation folder (not installer)
-          • Recommended: Copy game to iPhone via USB using Finder
+## Install on iPhone (as Web App)
+1. Open Safari and go to your GitHub Pages URL
+2. Tap Share button → "Add to Home Screen"
+3. Play like a native app!
 
-          EXPECTED PERFORMANCE (A17 Pro):
-          ────────────────────────────────
-          • GTA V (DX11, 720p):           30–45 FPS
-          • Forza Horizon 5 (DX12, 720p): 25–35 FPS
-          • Skyrim SE (DX11, 1080p):      ~60 FPS
-          • Cyberpunk 2077 (DX12, 540p):  20–25 FPS
+## Features
+- 🎮 On-screen analog joystick
+- 👥 6 playable characters
+- 🌟 Endless procedurally generated road
+- 🎵 Sound effects
+- ⚙️ Settings menu
+- 📱 Mobile-optimized touch controls
 
-          GRAPHICS STACK:
-          ───────────────
-          DX11 → DXVK 2.4 → Vulkan 1.3 → MoltenVK 1.2.11 → Metal (A17 Pro)
-          DX12 → VKD3D-Proton → Vulkan 1.3 → MoltenVK → Metal
-
-          TROUBLESHOOTING:
-          ────────────────
-          • Black screen: Ensure StikDebug JIT is active before launching
-          • Low FPS: Enable Dynamic Resolution Scaling in Settings
-          • Crash on load: Game may need vcredist — auto-installed from Runtime/
-          • EBADF error: Known 4K→16K page issue; restart app and retry
-          README
-          
-          echo "✅ README generated"
-
-      - name: Upload Final IPA
-        uses: actions/upload-artifact@v4
+## Play Now
+Visit: https://[your-github-username].github.io/[repo-name]/
+EOF
+      
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v3
         with:
-          name: GameHub-Pro-IPA
-          path: |
-            build/GameHub_Pro_v3.ipa
-            build/INSTALL_README.txt
-          retention-days: 14
-
-      - name: Print Build Summary
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./dist
+          publish_branch: gh-pages
+      
+      - name: Output success message
         run: |
-          echo "══════════════════════════════════════════════"
-          echo "  ✅ GAMEHUB PRO BUILD COMPLETE"
-          echo "══════════════════════════════════════════════"
-          echo "  IPA:      $(ls -lh build/GameHub_Pro_v3.ipa | awk '{print $5}')"
-          echo "  Engine:   FEX-Core x86→ARM64"
-          echo "  Graphics: DXVK+VKD3D → MoltenVK → Metal"
-          echo "  Target:   iPhone 15 Pro Max (A17 Pro)"
-          echo "  JIT:      StikDebug / SideStore"
-          echo "══════════════════════════════════════════════"
+          echo "✅ GAME BUILT SUCCESSFULLY!"
+          echo "📱 Your game will be available at:"
+          echo "   https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+          echo ""
+          echo "🔄 GitHub Pages may take 1-2 minutes to deploy"
+EOF
